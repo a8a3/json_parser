@@ -24,6 +24,7 @@ add_executable(json_test
     deserialization_test.cpp
     get_test.cpp
     serialization_test.cpp
+    subscript_test.cpp
 )
 
 target_link_libraries(json_test 

@@ -92,6 +92,12 @@ struct value_t {
     template<typename T>
     [[nodiscard]] std::expected<T, access_error> get() const;
 
+    // value with this key, or shared null value if absent or not an object
+    [[nodiscard]] const value_t& operator[] (std::string_view key) const;
+
+    // value with this idx, or shared null value if absent, or not an array
+    [[nodiscard]] const value_t& operator[] (std::size_t idx) const;
+
 private:
     [[nodiscard]] static std::string toString(auto v) {
         char buf[64];
@@ -99,6 +105,7 @@ private:
         assert(std::errc{} == err);
         return std::string(buf, ptr);
     }
+    static const value_t& null_value();
 };
 
 struct member_t {
@@ -140,6 +147,23 @@ inline const value_t* value_t::find(std::string_view key) const {
     return nullptr;
 }
 
+inline const value_t& value_t::null_value() {
+    static const value_t null_value{};
+    return null_value;
+}
+
+inline const value_t& value_t::operator[](std::string_view key) const {
+    const auto res = find(key);
+    return res ? *res : null_value();
+}
+
+inline const value_t& value_t::operator[](std::size_t idx) const {
+    if (const auto arr = std::get_if<array_t>(&payload)) {
+        if (arr->size() > idx) return (*arr)[idx];
+    }
+    return null_value();
+}
+
 template<typename T>
 std::expected<T, access_error> value_t::get() const {
     const auto* s = std::get_if<scalar_t>(&payload);
@@ -160,11 +184,7 @@ std::expected<T, access_error> value_t::get() const {
         T res{};
         const auto first = text.data();
         const auto last = first + text.size();
-        const auto [ptr, ec] = std::from_chars(
-            first, 
-            last, 
-            res
-        );
+        const auto [ptr, ec] = std::from_chars( first, last, res);
         if (std::errc::result_out_of_range == ec || std::errc::invalid_argument == ec) {
             return std::unexpected(access_error::out_of_range);
         }
