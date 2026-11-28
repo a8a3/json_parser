@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <concepts>
 #include <expected>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -35,13 +37,32 @@ struct scalar_t {
 };
 
 template<typename T>
-concept json_integral = std::integral<T> && !std::same_as<T, bool>;
+concept is_char_type =
+    std::same_as<std::remove_cv_t<T>, char>    ||
+    std::same_as<std::remove_cv_t<T>, wchar_t> ||
+    std::same_as<std::remove_cv_t<T>, char8_t> ||
+    std::same_as<std::remove_cv_t<T>, char16_t>||
+    std::same_as<std::remove_cv_t<T>, char32_t>;
 
 template<typename T>
-concept json_floating_point = std::floating_point<T> && !std::same_as<T, long double>;
+concept json_integral = 
+    std::integral<T> &&
+   !std::same_as<std::remove_cv_t<T>, bool> &&
+   !is_char_type<T>;
+
+template<typename T>
+concept json_floating_point = 
+    std::floating_point<T> && 
+   !std::same_as<std::remove_cv_t<T>, long double>;
 
 template<typename T>
 concept json_string = std::constructible_from<std::string, T>;
+
+enum class access_error : uint8_t {
+    type_mismatch = 0,
+    out_of_range,
+    not_an_integer
+};
 
 struct value_t {
     using payload_t = std::variant<scalar_t, object_t, array_t>;
@@ -64,7 +85,12 @@ struct value_t {
     bool operator==(const value_t&) const = default;
 
     // access methods
-    // TBD
+
+    // first member with this key; nullptr if absent or not an object
+    [[nodiscard]] const value_t* find(std::string_view key) const;
+
+    template<typename T>
+    [[nodiscard]] std::expected<T, access_error> get() const;
 
 private:
     [[nodiscard]] static std::string toString(auto v) {
@@ -82,7 +108,7 @@ struct member_t {
     bool operator==(const member_t&) const = default;
 };
 
-// constructor instantiates std::variant, which needs member_t complete
+// constructors instantiate std::variant, which needs member_t complete
 // GCC defers that instantiation, clang does not, these must stay below member_t
 inline value_t::value_t(scalar_t s) : payload{std::move(s)} {}
 inline value_t::value_t(payload_t p) : payload{std::move(p)} {}
@@ -105,6 +131,55 @@ inline value_t::value_t(std::nullptr_t) : payload(scalar_t{}) {}
 static_assert(std::is_nothrow_move_constructible_v<value_t>);
 static_assert(std::is_nothrow_move_constructible_v<member_t>);
 static_assert(std::is_aggregate_v<member_t>);
+
+inline const value_t* value_t::find(std::string_view key) const {
+    if (const auto* o = std::get_if<object_t>(&payload)) {
+        auto iter = std::ranges::find(*o, key, &member_t::key);
+        return iter != std::end(*o) ? &iter->value : nullptr;
+    }
+    return nullptr;
+}
+
+template<typename T>
+std::expected<T, access_error> value_t::get() const {
+    const auto* s = std::get_if<scalar_t>(&payload);
+    if (!s) {
+        return std::unexpected(access_error::type_mismatch);
+    }
+
+    if constexpr (std::same_as<bool, T>) {
+        if (scalar_t::kind::boolean != s->k)
+            return std::unexpected(access_error::type_mismatch);
+        return "true" == s->text_val;
+    }
+    else if constexpr (json_integral<T> || json_floating_point<T>) {
+        if (scalar_t::kind::number != s->k)
+            return std::unexpected(access_error::type_mismatch);
+
+        const auto& text = s->text_val;
+        T res{};
+        const auto first = text.data();
+        const auto last = first + text.size();
+        const auto [ptr, ec] = std::from_chars(
+            first, 
+            last, 
+            res
+        );
+        if (std::errc::result_out_of_range == ec || std::errc::invalid_argument == ec) {
+            return std::unexpected(access_error::out_of_range);
+        }
+        if (ptr != last) {
+            return std::unexpected(access_error::not_an_integer);
+        }
+        return res;
+    } else if constexpr (std::same_as<std::string, T>) {
+        if (scalar_t::kind::string != s->k)
+            return std::unexpected(access_error::type_mismatch);
+        return s->text_val;
+    } else {
+        static_assert(false, "get<T>: unsupported type");
+    }
+}
 
 enum class parse_error : uint8_t {
     unknown = 0,
@@ -148,7 +223,22 @@ inline constexpr std::string_view to_string(parse_error err) noexcept {
     return "invalid parse_error enum value"sv;
 }
 
+inline constexpr std::string_view to_string(access_error err) noexcept {
+    using namespace std::string_view_literals;
+    switch (err) {
+        case access_error::type_mismatch  : return "type_mismatch"sv;
+        case access_error::out_of_range   : return "out_of_range"sv;
+        case access_error::not_an_integer : return "not_an_integer"sv;
+    }
+    return "invalid access_error enum value"sv;
+}
+
 inline std::ostream& operator<<(std::ostream& os, parse_error err) {
+    os << to_string(err);
+    return os;
+}
+
+inline std::ostream& operator<<(std::ostream& os, access_error err) {
     os << to_string(err);
     return os;
 }

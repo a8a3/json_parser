@@ -19,8 +19,10 @@ INTERFACE
 )
 
 add_executable(json_test 
+    access_test.cpp
     common_test.cpp
     deserialization_test.cpp
+    get_test.cpp
     serialization_test.cpp
 )
 
