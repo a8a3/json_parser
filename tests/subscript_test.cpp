@@ -1,4 +1,5 @@
 #include <iomanip>
+#include <utility>
 #include <gtest/gtest.h>
 
 #include "json.hpp"
@@ -125,4 +126,163 @@ TEST(Subscript, WithGet) {
 
     // a missing field reaches get<T> as null
     EXPECT_EQ(access_error::type_mismatch, doc["body"]["in_reply_to"].get<int>().error());
+}
+
+// ---------------------------------------------------------------------------
+// writing: the non-const overloads
+// ---------------------------------------------------------------------------
+
+TEST(SubscriptWrite, Key) {
+    struct entry { std::string_view start; std::string_view key; value_t val; std::string_view expected; };
+    const auto cases = std::to_array<entry>({
+        {R"(null)"sv,          "a"sv, value_t{1},         R"({"a":1})"sv},          // null becomes an object
+        {R"({})"sv,            "a"sv, value_t{1},         R"({"a":1})"sv},
+        {R"({"a":1})"sv,       "a"sv, value_t{2},         R"({"a":2})"sv},          // replaced, not appended
+        {R"({"a":1})"sv,       "b"sv, value_t{"s"},       R"({"a":1,"b":"s"})"sv},  // appended at the end
+        {R"({"b":1,"a":2})"sv, "c"sv, value_t{true},      R"({"b":1,"a":2,"c":true})"sv}, // order kept
+        {R"({"a":1,"a":2})"sv, "a"sv, value_t{3},         R"({"a":3,"a":2})"sv},    // first match
+        {R"({"a":1})"sv,       "a"sv, value_t{object_t{}}, R"({"a":{}})"sv},        // type can change
+        {R"({"a":1})"sv,       "a"sv, value_t{nullptr},   R"({"a":null})"sv},
+        {R"({})"sv,            ""sv,  value_t{1},         R"({"":1})"sv},           // empty key is valid
+    });
+
+    for (const auto& [start, key, val, expected] : cases) {
+        value_t doc = parse(start);
+        doc[key] = val;
+        EXPECT_EQ(expected, serialize(doc)) << "start: " << std::quoted(start) << " key: " << std::quoted(key);
+    }
+}
+
+TEST(SubscriptWrite, KeyBuildsNestedLevels) {
+    value_t doc;
+    doc["a"]["b"]["c"] = 1;
+    EXPECT_EQ(R"({"a":{"b":{"c":1}}})", serialize(doc));
+
+    doc["a"]["b"]["d"] = 2;                                     // existing levels are reused
+    doc["a"]["x"] = "y";
+    EXPECT_EQ(R"({"a":{"b":{"c":1,"d":2},"x":"y"}})", serialize(doc));
+
+    value_t with_null = parse(R"({"a":null})"sv);
+    with_null["a"]["b"] = 1;                                    // a null member becomes an object too
+    EXPECT_EQ(R"({"a":{"b":1}})", serialize(with_null));
+}
+
+TEST(SubscriptWrite, KeyInsertsNull) {
+    value_t doc = parse(R"({"a":1})"sv);
+    const value_t& inserted = doc["new"];
+    EXPECT_EQ(value_t{}, inserted);
+    EXPECT_EQ(R"({"a":1,"new":null})", serialize(doc));
+}
+
+TEST(SubscriptWrite, Index) {
+    struct entry { std::string_view start; std::size_t idx; value_t val; std::string_view expected; };
+    const auto cases = std::to_array<entry>({
+        {R"([1,2])"sv,   0, value_t{"x"},       R"(["x",2])"sv},
+        {R"([1,2])"sv,   1, value_t{true},      R"([1,true])"sv},
+        {R"([1])"sv,     0, value_t{array_t{}}, R"([[]])"sv},              // type can change
+        {R"([1])"sv,     0, value_t{nullptr},   R"([null])"sv},
+    });
+
+    for (const auto& [start, idx, val, expected] : cases) {
+        value_t doc = parse(start);
+        doc[idx] = val;
+        EXPECT_EQ(expected, serialize(doc)) << "start: " << std::quoted(start) << " idx: " << idx;
+    }
+}
+
+TEST(SubscriptWrite, Mixed) {
+    value_t doc = parse(R"({"a":[1,{"b":2}],"c":[[0]]})"sv);
+    doc["a"][0] = "x";
+    doc["a"][1]["b"] = 3;
+    doc["a"][1]["new"] = 4;
+    doc["c"][0][0] = 5;
+    EXPECT_EQ(R"({"a":["x",{"b":3,"new":4}],"c":[[5]]})", serialize(doc));
+
+    value_t arr = parse(R"([null])"sv);
+    arr[0]["k"] = 1;                                            // null element becomes an object
+    EXPECT_EQ(R"([{"k":1}])", serialize(arr));
+}
+
+TEST(SubscriptWrite, ArrayFromScratch) {
+    // without push_back the size is fixed up front: assign an array of nulls, then fill it in
+    value_t doc;
+    doc["items"] = array_t{nullptr, nullptr};
+    doc["items"][0]["id"] = 1;                                  // null element becomes an object
+    doc["items"][0]["tags"] = array_t{"a", "b"};
+    doc["items"][1]["id"] = 2;
+    doc["items"][1]["tags"] = array_t{};
+    EXPECT_EQ(R"({"items":[{"id":1,"tags":["a","b"]},{"id":2,"tags":[]}]})", serialize(doc));
+
+    // the same document built in one expression
+    const value_t braced = object_t{
+        {"items", array_t{
+            object_t{{"id", 1}, {"tags", array_t{"a", "b"}}},
+            object_t{{"id", 2}, {"tags", array_t{}}},
+        }},
+    };
+    EXPECT_EQ(doc, braced);
+
+    // array as the root, with nested arrays
+    value_t root = array_t{nullptr, array_t{nullptr}};
+    root[0]["k"] = "v";
+    root[1][0] = 42;
+    EXPECT_EQ(R"([{"k":"v"},[42]])", serialize(root));
+}
+
+TEST(SubscriptWrite, ReturnsReferenceIntoDocument) {
+    value_t doc = parse(R"({"a":1,"arr":[1,2]})"sv);
+    EXPECT_EQ(doc.find("a"), &doc["a"]);
+
+    auto& arr = std::get<array_t>(doc["arr"].payload);
+    EXPECT_EQ(&arr[1], &doc["arr"][1]);
+}
+
+TEST(SubscriptWrite, ReadingNonConstDocumentInserts) {
+    // the non-const overload is picked for a non-const document, even when only reading
+    value_t doc = parse(R"({"a":1})"sv);
+    EXPECT_EQ(access_error::type_mismatch, doc["x"].get<int>().error());
+    EXPECT_EQ(R"({"a":1,"x":null})", serialize(doc));
+
+    // reading through a const reference does not
+    value_t other = parse(R"({"a":1})"sv);
+    EXPECT_EQ(access_error::type_mismatch, std::as_const(other)["x"].get<int>().error());
+    EXPECT_EQ(R"({"a":1})", serialize(other));
+}
+
+TEST(SubscriptWrite, BuildMaelstromReply) {
+    const value_t request = parse(
+        R"({"src":"c1","dest":"n1","body":{"type":"echo","msg_id":1,"echo":"hi"}})"sv);
+
+    value_t reply;
+    reply["src"] = request["dest"];
+    reply["dest"] = request["src"];
+    reply["body"]["type"] = "echo_ok";
+    reply["body"]["in_reply_to"] = request["body"]["msg_id"];
+    reply["body"]["echo"] = request["body"]["echo"];
+
+    EXPECT_EQ(R"({"src":"n1","dest":"c1","body":{"type":"echo_ok","in_reply_to":1,"echo":"hi"}})",
+              serialize(reply));
+}
+
+// abort() runs in release builds too, so these do not depend on NDEBUG
+TEST(SubscriptWriteDeathTest, KeyOnWrongType) {
+    value_t number{42};
+    EXPECT_DEATH(number["a"] = 1, "");
+    value_t str{"s"};
+    EXPECT_DEATH(str["a"] = 1, "");
+    value_t boolean{true};
+    EXPECT_DEATH(boolean["a"] = 1, "");
+    value_t arr = parse(R"([1])"sv);
+    EXPECT_DEATH(arr["a"] = 1, "");
+}
+
+TEST(SubscriptWriteDeathTest, IndexOnWrongTypeOrOutOfRange) {
+    value_t arr = parse(R"([1,2])"sv);
+    EXPECT_DEATH(arr[2] = 1, "");                               // one past the end
+    value_t empty = parse(R"([])"sv);
+    EXPECT_DEATH(empty[0] = 1, "");
+    value_t obj = parse(R"({"0":1})"sv);
+    EXPECT_DEATH(obj[0] = 1, "");                               // an object is not indexable
+    value_t null_value;
+    EXPECT_DEATH(null_value[0] = 1, "");                        // null does not become an array
 }

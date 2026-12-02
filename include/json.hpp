@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <concepts>
 #include <expected>
 #include <ostream>
@@ -86,17 +87,25 @@ struct value_t {
 
     // access methods
 
-    // first member with this key; nullptr if absent or not an object
-    [[nodiscard]] const value_t* find(std::string_view key) const;
-
+    // reading...
     template<typename T>
     [[nodiscard]] std::expected<T, access_error> get() const;
 
+    // first member with this key; nullptr if absent or not an object
+    [[nodiscard]] const value_t* find(std::string_view key) const;
     // value with this key, or shared null value if absent or not an object
     [[nodiscard]] const value_t& operator[] (std::string_view key) const;
-
-    // value with this idx, or shared null value if absent, or not an array
+    // value with this idx, or shared null value if out of range, or not an array
     [[nodiscard]] const value_t& operator[] (std::size_t idx) const;
+
+    // writing...
+    [[nodiscard]] value_t* find(std::string_view key);
+    // inserts a null member if missing;
+    // null becomes an empty object;
+    // the reference is invalidated by any later insert into the same object
+    [[nodiscard]] value_t& operator[] (std::string_view key);
+    // this must be an array, idx must be in range
+    [[nodiscard]] value_t& operator[] (std::size_t idx);
 
 private:
     [[nodiscard]] static std::string toString(auto v) {
@@ -147,6 +156,10 @@ inline const value_t* value_t::find(std::string_view key) const {
     return nullptr;
 }
 
+inline value_t* value_t::find(std::string_view key) {
+    return const_cast<value_t*>(std::as_const(*this).find(key));
+}
+
 inline const value_t& value_t::null_value() {
     static const value_t null_value{};
     return null_value;
@@ -162,6 +175,35 @@ inline const value_t& value_t::operator[](std::size_t idx) const {
         if (arr->size() > idx) return (*arr)[idx];
     }
     return null_value();
+}
+
+inline value_t& value_t::operator[] (std::string_view key) {
+    auto s = std::get_if<scalar_t>(&payload);
+    if (s && scalar_t::kind::null == s->k) {
+        // null becomes empty object
+        payload = object_t{};
+    }
+    auto o = std::get_if<object_t>(&payload);
+    if (!o) {
+        assert(false && "operator[](std::string_view): value is not an object");
+        // NB!
+        std::abort();
+    }
+    auto val = find(key);
+    if (val) return *val;
+    return o->emplace_back(std::string{key}, value_t{}).value;
+}
+
+inline value_t& value_t::operator[] (std::size_t idx) {
+    auto a = std::get_if<array_t>(&payload);
+    if (a) {
+        if (idx < a->size()) return (*a)[idx];
+        assert(false && "operator[](std::size_t): idx is out of range");
+    } else {
+        assert(false && "operator[](std::size_t): value is not an array");
+    }
+    // NB!
+    std::abort();
 }
 
 template<typename T>
