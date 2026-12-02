@@ -23,6 +23,7 @@ add_executable(json_test
     common_test.cpp
     deserialization_test.cpp
     get_test.cpp
+    helpers_test.cpp
     serialization_test.cpp
     subscript_test.cpp
 )

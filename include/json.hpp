@@ -12,6 +12,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <span>
 #include <system_error>
 #include <type_traits>
 #include <variant>
@@ -98,6 +99,21 @@ struct value_t {
     // value with this idx, or shared null value if out of range, or not an array
     [[nodiscard]] const value_t& operator[] (std::size_t idx) const;
 
+    // which JSON type this value holds; exactly one of these is true
+    [[nodiscard]] bool is_null() const noexcept;
+    [[nodiscard]] bool is_bool() const noexcept;
+    [[nodiscard]] bool is_number() const noexcept;
+    [[nodiscard]] bool is_string() const noexcept;
+    [[nodiscard]] bool is_object() const noexcept;
+    [[nodiscard]] bool is_array() const noexcept;
+
+    // element count of an array, member count of an object; 0 for anything else
+    [[nodiscard]] std::size_t size() const noexcept;
+
+    // the elements / members for a range-for; empty if this is not an array / object
+    [[nodiscard]] std::span<const value_t> as_array() const noexcept;
+    [[nodiscard]] std::span<const member_t> as_object() const noexcept;
+
     // writing...
     [[nodiscard]] value_t* find(std::string_view key);
     // inserts a null member if missing;
@@ -106,6 +122,11 @@ struct value_t {
     [[nodiscard]] value_t& operator[] (std::string_view key);
     // this must be an array, idx must be in range
     [[nodiscard]] value_t& operator[] (std::size_t idx);
+    // appends v and returns the new element
+    // *this must be an array or null (null is turned into an empty array first);
+    // on a number, string, boolean or object it aborts
+    // the reference is invalidated by any later push_back into the same array
+    value_t& push_back(value_t v);
 
 private:
     [[nodiscard]] static std::string toString(auto v) {
@@ -115,6 +136,8 @@ private:
         return std::string(buf, ptr);
     }
     static const value_t& null_value();
+    // true if this is a scalar of kind k
+    [[nodiscard]] bool is_scalar_of(scalar_t::kind k) const noexcept;
 };
 
 struct member_t {
@@ -149,11 +172,9 @@ static_assert(std::is_nothrow_move_constructible_v<member_t>);
 static_assert(std::is_aggregate_v<member_t>);
 
 inline const value_t* value_t::find(std::string_view key) const {
-    if (const auto* o = std::get_if<object_t>(&payload)) {
-        auto iter = std::ranges::find(*o, key, &member_t::key);
-        return iter != std::end(*o) ? &iter->value : nullptr;
-    }
-    return nullptr;
+    const auto members = as_object();   // empty if not an object
+    auto iter = std::ranges::find(members, key, &member_t::key);
+    return iter != members.end() ? &iter->value : nullptr;
 }
 
 inline value_t* value_t::find(std::string_view key) {
@@ -171,15 +192,40 @@ inline const value_t& value_t::operator[](std::string_view key) const {
 }
 
 inline const value_t& value_t::operator[](std::size_t idx) const {
-    if (const auto arr = std::get_if<array_t>(&payload)) {
-        if (arr->size() > idx) return (*arr)[idx];
-    }
-    return null_value();
+    const auto elements = as_array();   // empty if not an array
+    return idx < elements.size() ? elements[idx] : null_value();
+}
+
+inline bool value_t::is_scalar_of(scalar_t::kind k) const noexcept {
+    const auto* s = std::get_if<scalar_t>(&payload);
+    return s && k == s->k;
+}
+
+inline bool value_t::is_null() const noexcept   { return is_scalar_of(scalar_t::kind::null); }
+inline bool value_t::is_bool() const noexcept   { return is_scalar_of(scalar_t::kind::boolean); }
+inline bool value_t::is_number() const noexcept { return is_scalar_of(scalar_t::kind::number); }
+inline bool value_t::is_string() const noexcept { return is_scalar_of(scalar_t::kind::string); }
+inline bool value_t::is_object() const noexcept { return std::holds_alternative<object_t>(payload); }
+inline bool value_t::is_array() const noexcept  { return std::holds_alternative<array_t>(payload); }
+
+inline std::size_t value_t::size() const noexcept {
+    if (const auto* a = std::get_if<array_t>(&payload)) return a->size();
+    if (const auto* o = std::get_if<object_t>(&payload)) return o->size();
+    return 0;
+}
+
+inline std::span<const value_t> value_t::as_array() const noexcept {
+    if (const auto* a = std::get_if<array_t>(&payload)) return *a;
+    return {};
+}
+
+inline std::span<const member_t> value_t::as_object() const noexcept {
+    if (const auto* o = std::get_if<object_t>(&payload)) return *o;
+    return {};
 }
 
 inline value_t& value_t::operator[] (std::string_view key) {
-    auto s = std::get_if<scalar_t>(&payload);
-    if (s && scalar_t::kind::null == s->k) {
+    if (is_null()) {
         // null becomes empty object
         payload = object_t{};
     }
@@ -206,6 +252,20 @@ inline value_t& value_t::operator[] (std::size_t idx) {
     std::abort();
 }
 
+inline value_t& value_t::push_back(value_t v) {
+    if (is_null()) {
+        // null becomes an empty array, so a value can be built from nothing
+        payload = array_t{};
+    }
+    auto a = std::get_if<array_t>(&payload);
+    if (!a) {
+        assert(false && "push_back: value is not an array");
+        // NB!
+        std::abort();
+    }
+    return a->emplace_back(std::move(v));
+}
+
 template<typename T>
 std::expected<T, access_error> value_t::get() const {
     const auto* s = std::get_if<scalar_t>(&payload);
@@ -214,12 +274,12 @@ std::expected<T, access_error> value_t::get() const {
     }
 
     if constexpr (std::same_as<bool, T>) {
-        if (scalar_t::kind::boolean != s->k)
+        if (!is_bool())
             return std::unexpected(access_error::type_mismatch);
         return "true" == s->text_val;
     }
     else if constexpr (json_integral<T> || json_floating_point<T>) {
-        if (scalar_t::kind::number != s->k)
+        if (!is_number())
             return std::unexpected(access_error::type_mismatch);
 
         const auto& text = s->text_val;
@@ -235,7 +295,7 @@ std::expected<T, access_error> value_t::get() const {
         }
         return res;
     } else if constexpr (std::same_as<std::string, T>) {
-        if (scalar_t::kind::string != s->k)
+        if (!is_string())
             return std::unexpected(access_error::type_mismatch);
         return s->text_val;
     } else {

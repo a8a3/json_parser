@@ -229,6 +229,60 @@ TEST(SubscriptWrite, ArrayFromScratch) {
     EXPECT_EQ(R"([{"k":"v"},[42]])", serialize(root));
 }
 
+TEST(SubscriptWrite, PushBack) {
+    value_t arr;                                                // null becomes an array
+    arr.push_back(1);
+    arr.push_back("x");
+    arr.push_back(true);
+    arr.push_back(nullptr);
+    arr.push_back(object_t{});
+    arr.push_back(array_t{});
+    EXPECT_EQ(R"([1,"x",true,null,{},[]])", serialize(arr));
+
+    value_t parsed = parse(R"([1])"sv);
+    parsed.push_back(2);                                        // appends to an existing array
+    EXPECT_EQ(R"([1,2])", serialize(parsed));
+
+    value_t empty = parse(R"([])"sv);
+    empty.push_back(1);
+    EXPECT_EQ(R"([1])", serialize(empty));
+
+    // returns the new element, so it can be filled in place
+    value_t list;
+    list.push_back(object_t{})["id"] = 7;
+    EXPECT_EQ(R"([{"id":7}])", serialize(list));
+    EXPECT_EQ(&std::get<array_t>(list.payload).back(), &list.push_back(1));
+
+    // the argument is copied before the array grows, so pushing its own element is safe
+    value_t self = parse(R"([{"k":"v"}])"sv);
+    for (int i = 0; i < 10; ++i) {
+        self.push_back(self[0]);
+    }
+    EXPECT_EQ(11u, std::get<array_t>(self.payload).size());
+    EXPECT_EQ(value_t{"v"}, std::as_const(self)[10]["k"]);
+}
+
+TEST(SubscriptWrite, ArrayGrownFromScratch) {
+    // the push_back version of ArrayFromScratch: no size needed up front
+    value_t doc;
+    for (int id = 1; id <= 3; ++id) {
+        auto& item = doc["items"].push_back(object_t{});
+        item["id"] = id;
+        item["tags"].push_back("t" + std::to_string(id));
+    }
+    EXPECT_EQ(R"({"items":[{"id":1,"tags":["t1"]},{"id":2,"tags":["t2"]},{"id":3,"tags":["t3"]}]})",
+              serialize(doc));
+
+    // Maelstrom broadcast read_ok: the message count is only known at runtime
+    value_t reply;
+    reply["body"]["type"] = "read_ok";
+    reply["body"]["messages"] = array_t{};                      // stays [] when nothing is stored
+    for (int m : {5, 8, 13}) {
+        reply["body"]["messages"].push_back(m);
+    }
+    EXPECT_EQ(R"({"body":{"type":"read_ok","messages":[5,8,13]}})", serialize(reply));
+}
+
 TEST(SubscriptWrite, ReturnsReferenceIntoDocument) {
     value_t doc = parse(R"({"a":1,"arr":[1,2]})"sv);
     EXPECT_EQ(doc.find("a"), &doc["a"]);
@@ -285,4 +339,15 @@ TEST(SubscriptWriteDeathTest, IndexOnWrongTypeOrOutOfRange) {
     EXPECT_DEATH(obj[0] = 1, "");                               // an object is not indexable
     value_t null_value;
     EXPECT_DEATH(null_value[0] = 1, "");                        // null does not become an array
+}
+
+TEST(SubscriptWriteDeathTest, PushBackOnWrongType) {
+    value_t number{42};
+    EXPECT_DEATH(number.push_back(1), "");
+    value_t str{"s"};
+    EXPECT_DEATH(str.push_back(1), "");
+    value_t boolean{false};
+    EXPECT_DEATH(boolean.push_back(1), "");
+    value_t obj = parse(R"({})"sv);
+    EXPECT_DEATH(obj.push_back(1), "");                         // an empty object is still an object
 }
